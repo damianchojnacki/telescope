@@ -1,6 +1,7 @@
 {
     "compilerOptions": {
-        "target": "es6",
+        "experimentalDecorators": true,
+        "target": "ES2021",
         "module": "ESNext",
         "outDir": "./dist",
         "rootDir": "./src",
