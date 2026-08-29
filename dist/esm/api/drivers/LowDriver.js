@@ -9,16 +9,20 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 };
 import { unlinkSync } from "fs";
 import JSONFileSyncAdapter from "./JSONFileSyncAdapter.js";
+import { matchesTag } from "./tagMatch.js";
 export default class LowDriver {
-    constructor() {
+    constructor(options = {}) {
+        var _a;
         this.db = {
             requests: [],
             exceptions: [],
             dumps: [],
             logs: [],
+            queries: [],
             "client-requests": [],
         };
         this.adapter = new JSONFileSyncAdapter('db.json');
+        this.maxEntries = (_a = options.maxEntries) !== null && _a !== void 0 ? _a : 0;
         this.adapter.read();
     }
     read() {
@@ -28,11 +32,13 @@ export default class LowDriver {
     write() {
         this.adapter.write(this.db);
     }
-    get(name, take) {
-        var _a;
+    get(name, take, tag) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a;
             this.read();
-            return (_a = (take ? this.db[name].slice(0, take) : this.db[name])) !== null && _a !== void 0 ? _a : [];
+            // Filter before slicing, or an uncommon tag yields an empty page.
+            const entries = ((_a = this.db[name]) !== null && _a !== void 0 ? _a : []).filter((entry) => matchesTag(entry, tag));
+            return take ? entries.slice(0, take) : entries;
         });
     }
     find(name, id) {
@@ -56,6 +62,9 @@ export default class LowDriver {
         return __awaiter(this, void 0, void 0, function* () {
             this.read();
             this.db[name].unshift(data);
+            if (this.maxEntries > 0 && this.db[name].length > this.maxEntries) {
+                this.db[name].length = this.maxEntries;
+            }
             this.write();
         });
     }
@@ -65,6 +74,23 @@ export default class LowDriver {
             this.db[name].splice(index, 1);
             this.db[name].unshift(toUpdate);
             this.write();
+        });
+    }
+    prune(before) {
+        return __awaiter(this, void 0, void 0, function* () {
+            this.read();
+            const cutoff = before.getTime();
+            let pruned = 0;
+            for (const key of Object.keys(this.db)) {
+                const kept = this.db[key].filter((entry) => new Date(entry.created_at).getTime() >= cutoff);
+                pruned += this.db[key].length - kept.length;
+                // @ts-ignore — key indexes a union of entry array types
+                this.db[key] = kept;
+            }
+            if (pruned > 0) {
+                this.write();
+            }
+            return pruned;
         });
     }
     truncate() {

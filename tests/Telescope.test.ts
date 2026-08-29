@@ -25,7 +25,7 @@ describe('Telescope', () => {
         })
 
         expect(
-            Telescope.getEnabledWatchers()
+            telescope.getEnabledWatchers()
         ).toEqual([
             WatcherEntryCollectionType.request,
             WatcherEntryCollectionType.exception
@@ -35,7 +35,9 @@ describe('Telescope', () => {
     it('serves static files', (done) => {
         const app = express()
 
-        Telescope.setup(app)
+        const telescope = Telescope.setup(app)
+
+        app.use('/telescope', telescope.router())
 
         request(app)
             .get('/telescope/app.css')
@@ -59,7 +61,9 @@ describe('Telescope', () => {
 
         const telescope = Telescope.setup(app)
 
-        Telescope.getEnabledWatchers().forEach((watcher) => {
+        app.use('/telescope', telescope.router())
+
+        telescope.getEnabledWatchers().forEach((watcher: string) => {
             request(app)
                 .get(`/telescope/${watcher}`)
                 .expect(200, done)
@@ -69,7 +73,9 @@ describe('Telescope', () => {
     it('redirects to requests page from base route', (done) => {
         const app = express()
 
-        Telescope.setup(app)
+        const telescope = Telescope.setup(app)
+
+        app.use('/telescope', telescope.router())
 
         request(app)
             .get(`/telescope`)
@@ -81,7 +87,9 @@ describe('Telescope', () => {
 
         const app = express()
 
-        Telescope.setup(app)
+        const telescope = Telescope.setup(app)
+
+        app.use('/telescope', telescope.router())
 
         request(app)
             .get(`/telescope`)
@@ -93,9 +101,11 @@ describe('Telescope', () => {
 
         const app = express()
 
-        Telescope.setup(app, {
+        const telescope = Telescope.setup(app, {
             isAuthorized: (request, response, next) => next()
         })
+
+        app.use('/telescope', telescope.router())
 
         request(app)
             .get(`/telescope/requests`)

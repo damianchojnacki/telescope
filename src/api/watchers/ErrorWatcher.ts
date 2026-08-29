@@ -5,6 +5,8 @@ import WatcherEntry, {WatcherEntryCollectionType, WatcherEntryDataType} from "..
 import Telescope from "../Telescope.js"
 import {hostname} from "os"
 import StackUtils from "stack-utils"
+import {currentBatchId} from "../context.js"
+import {ResolvedConfig} from "../config.js"
 
 export interface ErrorWatcherData
 {
@@ -29,22 +31,21 @@ export class ErrorWatcherEntry extends WatcherEntry<ErrorWatcherData>
 export default class ErrorWatcher
 {
     public static entryType = WatcherEntryCollectionType.exception
-    public static ignoreErrors: ErrorConstructor[] = []
 
     private error: Error
-    private batchId?: string
+    private config: ResolvedConfig
 
-    constructor(error: Error, batchId?: string)
+    constructor(error: Error, config: ResolvedConfig)
     {
         this.error = error
-        this.batchId = batchId
+        this.config = config
     }
 
     public static setup(telescope: Telescope)
     {
         telescope.app.use(async (error: Error, request: Request, response: Response, next: NextFunction) => {
             try{
-                const watcher = new ErrorWatcher(error, telescope.batchId)
+                const watcher = new ErrorWatcher(error, telescope.config)
 
                 if (watcher.shouldIgnore()) {
                     next(error)
@@ -63,7 +64,7 @@ export default class ErrorWatcher
         // catch async errors
         process
             .on('uncaughtException', async error => {
-                const watcher = new ErrorWatcher(error, telescope.batchId)
+                const watcher = new ErrorWatcher(error, telescope.config)
 
                 if (watcher.shouldIgnore()) {
                     return
@@ -100,7 +101,7 @@ export default class ErrorWatcher
             line: this.getFileInfo().line,
             line_preview: this.getLinePreview(),
             occurrences: (error?.content.occurrences ?? 0) + 1,
-        }, this.batchId)
+        }, currentBatchId())
 
         error ? await DB.errors().update(index, entry) : await DB.errors().save(entry)
     }
@@ -114,7 +115,7 @@ export default class ErrorWatcher
 
     public shouldIgnore(): boolean
     {
-        return ErrorWatcher.ignoreErrors.includes(this.error.constructor as ErrorConstructor)
+        return this.config.ignoreErrors.includes(this.error.constructor as ErrorConstructor)
     }
 
     private getFileInfo()

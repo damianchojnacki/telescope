@@ -1,5 +1,6 @@
-import WatcherEntry, { WatcherEntryCollectionType } from "../WatcherEntry.js";
+import WatcherEntry from "../WatcherEntry.js";
 import Telescope from "../Telescope.js";
+import { ResolvedConfig } from "../config.js";
 export interface ErrorWatcherData {
     hostname: string;
     class: string;
@@ -14,11 +15,10 @@ export declare class ErrorWatcherEntry extends WatcherEntry<ErrorWatcherData> {
     constructor(data: ErrorWatcherData, batchId?: string);
 }
 export default class ErrorWatcher {
-    static entryType: WatcherEntryCollectionType;
-    static ignoreErrors: ErrorConstructor[];
+    static entryType: "exceptions";
     private error;
-    private batchId?;
-    constructor(error: Error, batchId?: string);
+    private config;
+    constructor(error: Error, config: ResolvedConfig);
     static setup(telescope: Telescope): void;
     private getSameError;
     saveOrUpdate(): Promise<void>;

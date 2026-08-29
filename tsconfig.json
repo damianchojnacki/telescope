@@ -6,7 +6,9 @@
         "rootDir": "./src",
         "strict": true,
         "moduleResolution": "node",
-        "esModuleInterop": true
+        "esModuleInterop": true,
+        "isolatedModules": true,
+        "skipLibCheck": true
     },
     "include": [
         "src/**/*",

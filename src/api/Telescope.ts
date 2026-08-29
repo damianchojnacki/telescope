@@ -1,139 +1,178 @@
-import express, {Express, NextFunction, Request, Response} from 'express'
-import DB, {Driver} from './DB.js'
+import express, {Express, Router} from 'express'
+import DB from './DB.js'
 import ClientRequestWatcher from "./watchers/ClientRequestWatcher.js"
 import LogWatcher from "./watchers/LogWatcher.js"
-import RequestWatcher, {GetUserFunction} from "./watchers/RequestWatcher.js"
-import {v4 as uuidv4} from "uuid"
+import RequestWatcher from "./watchers/RequestWatcher.js"
+import {randomUUID} from "node:crypto"
+import {runWithContext} from "./context.js"
 import {WatcherEntryCollectionType} from "./WatcherEntry.js"
 import ErrorWatcher from "./watchers/ErrorWatcher.js"
 import DumpWatcher from "./watchers/DumpWatcher.js"
-import {existsSync} from "fs"
-import {fileURLToPath, resolve} from "url"
-import * as url from "url"
-import path from "path"
+import QueryWatcher from "./watchers/QueryWatcher.js"
+import {ResolvedConfig, resolveConfig, TelescopeOptions} from "./config.js"
+import {readIndex, resolveClientDir} from "./client.js"
+import {join} from "node:path"
+
+export type {TelescopeOptions, ResolvedConfig} from "./config.js"
 
 export type Watcher =
     typeof RequestWatcher |
     typeof ErrorWatcher |
     typeof ClientRequestWatcher |
     typeof DumpWatcher |
-    typeof LogWatcher
+    typeof LogWatcher |
+    typeof QueryWatcher
 
-export interface TelescopeOptions
-{
-    enabledWatchers?: Watcher[]
-    databaseDriver?: Driver
-    responseSizeLimit?: number
-    paramsToHide?: string[]
-    ignorePaths?: string[]
-    clientIgnoreUrls?: string[]
-    ignoreErrors?: ErrorConstructor[]
-    isAuthorized?: (request: Request, response: Response, next: NextFunction) => void
-    getUser?: GetUserFunction
-}
+const DEFAULT_WATCHERS: Watcher[] = [
+    RequestWatcher,
+    ErrorWatcher,
+    ClientRequestWatcher,
+    DumpWatcher,
+    LogWatcher,
+    // No capture() of its own - entries arrive via wrapPool - but it must be
+    // enabled so the queries route is registered and the nav item appears.
+    QueryWatcher
+]
 
 export default class Telescope
 {
-    private static enabledWatchers: Watcher[] = [
-        RequestWatcher,
-        ErrorWatcher,
-        ClientRequestWatcher,
-        DumpWatcher,
-        LogWatcher
-    ]
-
     public app: Express
-    public batchId?: string
+    public readonly config: ResolvedConfig
+    public readonly enabledWatchers: Watcher[]
+    public recording = true
 
-    constructor(app: Express)
+    private pruneTimer?: ReturnType<typeof setInterval>
+
+    constructor(app: Express, options?: TelescopeOptions)
     {
         this.app = app
+        this.config = resolveConfig(options)
+        this.enabledWatchers = (options?.enabledWatchers as Watcher[]) ?? DEFAULT_WATCHERS
+
+        if (options?.databaseDriver) {
+            DB.configure(options.databaseDriver, {maxEntries: this.config.maxEntries})
+        }
+
+        DB.configureFilter(this.config.filter)
     }
 
     public static setup(app: Express, options?: TelescopeOptions)
     {
-        Telescope.config(options ?? {})
-
-        const telescope = new Telescope(app)
-
-        app.use('/telescope', Telescope.isAuthorized)
-
-        telescope.setUpApi()
-        telescope.setUpStaticFiles()
+        const telescope = new Telescope(app, options)
 
         app.use((request, response, next) => {
-            telescope.batchId = uuidv4()
+            if (!telescope.recording) {
+                next()
 
-            Telescope.enabledWatchers.includes(RequestWatcher)
-            && RequestWatcher.capture(request, response, telescope.batchId, options?.getUser)
+                return
+            }
 
-            next()
+            runWithContext({batchId: randomUUID(), shouldRecord: telescope.rollSample()}, () => {
+                telescope.isEnabled(RequestWatcher)
+                && RequestWatcher.capture(request, response, telescope.config)
+
+                next()
+            })
         })
 
-        Telescope.enabledWatchers.includes(ClientRequestWatcher)
+        telescope.startPruning()
+
+        telescope.isEnabled(ClientRequestWatcher)
         && ClientRequestWatcher.capture(telescope)
 
-        Telescope.enabledWatchers.includes(LogWatcher)
+        telescope.isEnabled(LogWatcher)
         && LogWatcher.capture(telescope)
 
         return telescope
     }
 
-    public static config(options: TelescopeOptions)
+    /** Sampling decision for one batch. */
+    private rollSample(): boolean
     {
-        if (options.enabledWatchers) {
-            Telescope.enabledWatchers = options.enabledWatchers
-        }
-
-        if (options.isAuthorized) {
-            Telescope.isAuthorized = options.isAuthorized
-        }
-
-        if (options.databaseDriver) {
-            DB.driver = options.databaseDriver
-        }
-
-        if (options.responseSizeLimit) {
-            RequestWatcher.responseSizeLimit = options.responseSizeLimit
-        }
-
-        if (options.ignorePaths) {
-            RequestWatcher.ignorePaths = options.ignorePaths
-        }
-
-        if (options.paramsToHide) {
-            RequestWatcher.paramsToHide = options.paramsToHide
-        }
-
-        if (options.ignoreErrors) {
-            ErrorWatcher.ignoreErrors = options.ignoreErrors
-        }
-
-        if (options.clientIgnoreUrls) {
-            ClientRequestWatcher.ignoreUrls = options.clientIgnoreUrls
-        }
+        return this.config.sampleRate >= 1 || Math.random() < this.config.sampleRate
     }
 
-    private static isAuthorized(request: Request, response: Response, next: NextFunction): void
+    /**
+     * Delete everything older than the retention window. Safe to call by hand
+     * — from a cron, a shutdown hook, or a test.
+     */
+    public async prune(): Promise<number>
     {
-        if (process.env.NODE_ENV === "production") {
-            response.status(403).send('Forbidden')
+        if (this.config.retentionHours <= 0) {
+            return 0
+        }
 
+        const before = new Date(Date.now() - this.config.retentionHours * 60 * 60 * 1000)
+
+        return DB.prune(before)
+    }
+
+    /**
+     * Start the background sweeper. The timer is unref'd so it never holds the
+     * process open — a debug tool should not be the reason a container refuses
+     * to exit — and it is idempotent, so repeated setup() calls in tests do not
+     * stack timers.
+     */
+    public startPruning(): void
+    {
+        if (this.pruneTimer || this.config.retentionHours <= 0 || this.config.pruneIntervalMs <= 0) {
             return
         }
 
-        next()
+        this.pruneTimer = setInterval(() => {
+            // A sweep failure must not take the process down: this runs
+            // detached, so there is nobody to catch a rejection.
+            this.prune().catch((error) => console.error('[telescope] prune failed', error))
+        }, this.config.pruneIntervalMs)
+
+        this.pruneTimer.unref?.()
     }
 
-    public static getEnabledWatchers(): string[]
+    public stopPruning(): void
     {
-        return Telescope.enabledWatchers.map((watcher) => watcher.entryType)
+        if (this.pruneTimer) {
+            clearInterval(this.pruneTimer)
+
+            this.pruneTimer = undefined
+        }
     }
 
-    private setUpApi()
+    public isEnabled(watcher: Watcher): boolean
     {
-        this.app.post('/telescope/telescope-api/:entry', async (request, response) => {
-            const entries = await DB.entry(request.params.entry as WatcherEntryCollectionType).get(Number(request.query.take ?? 50))
+        return this.enabledWatchers.includes(watcher)
+    }
+
+    public getEnabledWatchers(): string[]
+    {
+        return this.enabledWatchers.map((watcher) => watcher.entryType)
+    }
+
+    /**
+     * Returns a Router for the caller to mount wherever they like. Mount it at
+     * the same prefix given as `path` so the client's generated links resolve.
+     */
+    public router(): Router
+    {
+        const router = Router()
+
+        if (!this.config.enableClient) {
+            return router
+        }
+
+        router.use(this.config.isAuthorized)
+
+        router.post('/telescope-api/toggle-recording', (request, response) => {
+            this.recording = !this.recording
+
+            response.json({recording: this.recording})
+        })
+
+        router.post('/telescope-api/:entry', async (request, response) => {
+            const entries = await DB.entry(request.params.entry as WatcherEntryCollectionType).get(
+                Number(request.query.take ?? 50),
+                // The client always sends ?tag=, empty when the box is blank.
+                typeof request.query.tag === 'string' ? request.query.tag : undefined,
+            )
 
             response.json({
                 entries,
@@ -141,7 +180,39 @@ export default class Telescope
             })
         })
 
-        this.app.get('/telescope/telescope-api/:entry/:id', async (request, response) => {
+        /**
+         * A deliberately empty authenticated GET.
+         *
+         * The panel is a plain page — it never loads the host app's auth SDK,
+         * so nothing here keeps a short-lived session cookie alive. Session
+         * middleware typically renews an expired cookie silently, but only on
+         * a GET (Clerk's own refresh is gated on `request.method === 'GET'`),
+         * and the panel polls with POST. The expiry therefore reaches the user
+         * as a 401 that a manual reload appears to cure — a page load being
+         * the one other request shape such middleware will renew on.
+         *
+         * This route does no work at all. Its whole purpose is to be a GET the
+         * host's middleware can renew the session on, so the client can retry
+         * a 401 instead of surfacing it. It stays behind isAuthorized: it must
+         * not become an unauthenticated endpoint.
+         */
+        router.get('/telescope-api/keepalive', (request, response) => {
+            response.status(204).end()
+        })
+
+        router.get('/telescope-api/entries', async (request, response) => {
+            response.json({
+                enabled: this.getEnabledWatchers()
+            })
+        })
+
+        router.delete('/telescope-api/entries', async (request, response) => {
+            await DB.truncate()
+
+            response.send("OK")
+        })
+
+        router.get('/telescope-api/:entry/:id', async (request, response) => {
             const entry = await DB.entry(request.params.entry as WatcherEntryCollectionType).find(request.params.id)
 
             response.json({
@@ -150,44 +221,23 @@ export default class Telescope
             })
         })
 
-        this.app.delete("/telescope/telescope-api/entries", async (request, response) => {
-            await DB.truncate()
+        const dir = resolveClientDir()
 
-            response.send("OK")
+        router.use('/app.js', express.static(join(dir, 'app.js')))
+        router.use('/app.css', express.static(join(dir, 'app.css')))
+        router.use('/app-dark.css', express.static(join(dir, 'app-dark.css')))
+        router.use('/favicon.ico', express.static(join(dir, 'favicon.ico')))
+
+        const serveIndex = (request: any, response: any) =>
+            response.type('html').send(readIndex(this.config, this.recording))
+
+        this.getEnabledWatchers().forEach((watcher) => {
+            router.get(`/${watcher}`, serveIndex)
+            router.get(`/${watcher}/:id`, serveIndex)
         })
 
-        this.app.get("/telescope/telescope-api/entries", async (request, response) => {
-            response.json({
-                enabled: Telescope.getEnabledWatchers()
-            })
-        })
-    }
+        router.get('/', (request, response) => response.redirect(`/${this.config.path}/requests`))
 
-    private resolveDir(): string
-    {
-        let dir = process.cwd() + '/node_modules/@damianchojnacki/telescope/dist/'
-
-        if(!existsSync(dir + 'index.html')){
-            dir = path.join(process.cwd(), '/dist/')
-        }
-
-        return dir
-    }
-
-    private setUpStaticFiles()
-    {
-        const dir = this.resolveDir()
-
-        this.app.use('/telescope/app.js', express.static(dir + "app.js"))
-        this.app.use('/telescope/app.css', express.static(dir + "app.css"))
-        this.app.use('/telescope/app-dark.css', express.static(dir + "app-dark.css"))
-        this.app.use('/telescope/favicon.ico', express.static(dir + "favicon.ico"))
-
-        Telescope.getEnabledWatchers().forEach((watcher) => {
-            this.app.use(`/telescope/${watcher}`, express.static(dir + 'index.html'))
-            this.app.use(`/telescope/${watcher}/:id`, express.static(dir + 'index.html'))
-        })
-
-        this.app.get('/telescope/', (request, response) => response.redirect('/telescope/requests'))
+        return router
     }
 }

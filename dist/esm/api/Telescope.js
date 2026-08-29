@@ -7,125 +7,179 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
         step((generator = generator.apply(thisArg, _arguments || [])).next());
     });
 };
-import express from 'express';
+import express, { Router } from 'express';
 import DB from './DB.js';
 import ClientRequestWatcher from "./watchers/ClientRequestWatcher.js";
 import LogWatcher from "./watchers/LogWatcher.js";
 import RequestWatcher from "./watchers/RequestWatcher.js";
-import { v4 as uuidv4 } from "uuid";
+import { randomUUID } from "node:crypto";
+import { runWithContext } from "./context.js";
 import ErrorWatcher from "./watchers/ErrorWatcher.js";
 import DumpWatcher from "./watchers/DumpWatcher.js";
-import { existsSync } from "fs";
-import path from "path";
+import QueryWatcher from "./watchers/QueryWatcher.js";
+import { resolveConfig } from "./config.js";
+import { readIndex, resolveClientDir } from "./client.js";
+import { join } from "node:path";
+const DEFAULT_WATCHERS = [
+    RequestWatcher,
+    ErrorWatcher,
+    ClientRequestWatcher,
+    DumpWatcher,
+    LogWatcher,
+    // No capture() of its own - entries arrive via wrapPool - but it must be
+    // enabled so the queries route is registered and the nav item appears.
+    QueryWatcher
+];
 export default class Telescope {
-    constructor(app) {
+    constructor(app, options) {
+        var _a;
+        this.recording = true;
         this.app = app;
+        this.config = resolveConfig(options);
+        this.enabledWatchers = (_a = options === null || options === void 0 ? void 0 : options.enabledWatchers) !== null && _a !== void 0 ? _a : DEFAULT_WATCHERS;
+        if (options === null || options === void 0 ? void 0 : options.databaseDriver) {
+            DB.configure(options.databaseDriver, { maxEntries: this.config.maxEntries });
+        }
+        DB.configureFilter(this.config.filter);
     }
     static setup(app, options) {
-        Telescope.config(options !== null && options !== void 0 ? options : {});
-        const telescope = new Telescope(app);
-        app.use('/telescope', Telescope.isAuthorized);
-        telescope.setUpApi();
-        telescope.setUpStaticFiles();
+        const telescope = new Telescope(app, options);
         app.use((request, response, next) => {
-            telescope.batchId = uuidv4();
-            Telescope.enabledWatchers.includes(RequestWatcher)
-                && RequestWatcher.capture(request, response, telescope.batchId, options === null || options === void 0 ? void 0 : options.getUser);
-            next();
+            if (!telescope.recording) {
+                next();
+                return;
+            }
+            runWithContext({ batchId: randomUUID(), shouldRecord: telescope.rollSample() }, () => {
+                telescope.isEnabled(RequestWatcher)
+                    && RequestWatcher.capture(request, response, telescope.config);
+                next();
+            });
         });
-        Telescope.enabledWatchers.includes(ClientRequestWatcher)
+        telescope.startPruning();
+        telescope.isEnabled(ClientRequestWatcher)
             && ClientRequestWatcher.capture(telescope);
-        Telescope.enabledWatchers.includes(LogWatcher)
+        telescope.isEnabled(LogWatcher)
             && LogWatcher.capture(telescope);
         return telescope;
     }
-    static config(options) {
-        if (options.enabledWatchers) {
-            Telescope.enabledWatchers = options.enabledWatchers;
-        }
-        if (options.isAuthorized) {
-            Telescope.isAuthorized = options.isAuthorized;
-        }
-        if (options.databaseDriver) {
-            DB.driver = options.databaseDriver;
-        }
-        if (options.responseSizeLimit) {
-            RequestWatcher.responseSizeLimit = options.responseSizeLimit;
-        }
-        if (options.ignorePaths) {
-            RequestWatcher.ignorePaths = options.ignorePaths;
-        }
-        if (options.paramsToHide) {
-            RequestWatcher.paramsToHide = options.paramsToHide;
-        }
-        if (options.ignoreErrors) {
-            ErrorWatcher.ignoreErrors = options.ignoreErrors;
-        }
-        if (options.clientIgnoreUrls) {
-            ClientRequestWatcher.ignoreUrls = options.clientIgnoreUrls;
-        }
+    /** Sampling decision for one batch. */
+    rollSample() {
+        return this.config.sampleRate >= 1 || Math.random() < this.config.sampleRate;
     }
-    static isAuthorized(request, response, next) {
-        if (process.env.NODE_ENV === "production") {
-            response.status(403).send('Forbidden');
+    /**
+     * Delete everything older than the retention window. Safe to call by hand
+     * — from a cron, a shutdown hook, or a test.
+     */
+    prune() {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (this.config.retentionHours <= 0) {
+                return 0;
+            }
+            const before = new Date(Date.now() - this.config.retentionHours * 60 * 60 * 1000);
+            return DB.prune(before);
+        });
+    }
+    /**
+     * Start the background sweeper. The timer is unref'd so it never holds the
+     * process open — a debug tool should not be the reason a container refuses
+     * to exit — and it is idempotent, so repeated setup() calls in tests do not
+     * stack timers.
+     */
+    startPruning() {
+        var _a, _b;
+        if (this.pruneTimer || this.config.retentionHours <= 0 || this.config.pruneIntervalMs <= 0) {
             return;
         }
-        next();
+        this.pruneTimer = setInterval(() => {
+            // A sweep failure must not take the process down: this runs
+            // detached, so there is nobody to catch a rejection.
+            this.prune().catch((error) => console.error('[telescope] prune failed', error));
+        }, this.config.pruneIntervalMs);
+        (_b = (_a = this.pruneTimer).unref) === null || _b === void 0 ? void 0 : _b.call(_a);
     }
-    static getEnabledWatchers() {
-        return Telescope.enabledWatchers.map((watcher) => watcher.entryType);
+    stopPruning() {
+        if (this.pruneTimer) {
+            clearInterval(this.pruneTimer);
+            this.pruneTimer = undefined;
+        }
     }
-    setUpApi() {
-        this.app.post('/telescope/telescope-api/:entry', (request, response) => __awaiter(this, void 0, void 0, function* () {
+    isEnabled(watcher) {
+        return this.enabledWatchers.includes(watcher);
+    }
+    getEnabledWatchers() {
+        return this.enabledWatchers.map((watcher) => watcher.entryType);
+    }
+    /**
+     * Returns a Router for the caller to mount wherever they like. Mount it at
+     * the same prefix given as `path` so the client's generated links resolve.
+     */
+    router() {
+        const router = Router();
+        if (!this.config.enableClient) {
+            return router;
+        }
+        router.use(this.config.isAuthorized);
+        router.post('/telescope-api/toggle-recording', (request, response) => {
+            this.recording = !this.recording;
+            response.json({ recording: this.recording });
+        });
+        router.post('/telescope-api/:entry', (request, response) => __awaiter(this, void 0, void 0, function* () {
             var _a;
-            const entries = yield DB.entry(request.params.entry).get(Number((_a = request.query.take) !== null && _a !== void 0 ? _a : 50));
+            const entries = yield DB.entry(request.params.entry).get(Number((_a = request.query.take) !== null && _a !== void 0 ? _a : 50), 
+            // The client always sends ?tag=, empty when the box is blank.
+            typeof request.query.tag === 'string' ? request.query.tag : undefined);
             response.json({
                 entries,
                 status: "enabled"
             });
         }));
-        this.app.get('/telescope/telescope-api/:entry/:id', (request, response) => __awaiter(this, void 0, void 0, function* () {
-            var _b;
-            const entry = yield DB.entry(request.params.entry).find(request.params.id);
+        /**
+         * A deliberately empty authenticated GET.
+         *
+         * The panel is a plain page — it never loads the host app's auth SDK,
+         * so nothing here keeps a short-lived session cookie alive. Session
+         * middleware typically renews an expired cookie silently, but only on
+         * a GET (Clerk's own refresh is gated on `request.method === 'GET'`),
+         * and the panel polls with POST. The expiry therefore reaches the user
+         * as a 401 that a manual reload appears to cure — a page load being
+         * the one other request shape such middleware will renew on.
+         *
+         * This route does no work at all. Its whole purpose is to be a GET the
+         * host's middleware can renew the session on, so the client can retry
+         * a 401 instead of surfacing it. It stays behind isAuthorized: it must
+         * not become an unauthenticated endpoint.
+         */
+        router.get('/telescope-api/keepalive', (request, response) => {
+            response.status(204).end();
+        });
+        router.get('/telescope-api/entries', (request, response) => __awaiter(this, void 0, void 0, function* () {
             response.json({
-                entry,
-                batch: yield DB.batch((_b = entry === null || entry === void 0 ? void 0 : entry.batchId) !== null && _b !== void 0 ? _b : '')
+                enabled: this.getEnabledWatchers()
             });
         }));
-        this.app.delete("/telescope/telescope-api/entries", (request, response) => __awaiter(this, void 0, void 0, function* () {
+        router.delete('/telescope-api/entries', (request, response) => __awaiter(this, void 0, void 0, function* () {
             yield DB.truncate();
             response.send("OK");
         }));
-        this.app.get("/telescope/telescope-api/entries", (request, response) => __awaiter(this, void 0, void 0, function* () {
+        router.get('/telescope-api/:entry/:id', (request, response) => __awaiter(this, void 0, void 0, function* () {
+            var _a;
+            const entry = yield DB.entry(request.params.entry).find(request.params.id);
             response.json({
-                enabled: Telescope.getEnabledWatchers()
+                entry,
+                batch: yield DB.batch((_a = entry === null || entry === void 0 ? void 0 : entry.batchId) !== null && _a !== void 0 ? _a : '')
             });
         }));
-    }
-    resolveDir() {
-        let dir = process.cwd() + '/node_modules/@damianchojnacki/telescope/dist/';
-        if (!existsSync(dir + 'index.html')) {
-            dir = path.join(process.cwd(), '/dist/');
-        }
-        return dir;
-    }
-    setUpStaticFiles() {
-        const dir = this.resolveDir();
-        this.app.use('/telescope/app.js', express.static(dir + "app.js"));
-        this.app.use('/telescope/app.css', express.static(dir + "app.css"));
-        this.app.use('/telescope/app-dark.css', express.static(dir + "app-dark.css"));
-        this.app.use('/telescope/favicon.ico', express.static(dir + "favicon.ico"));
-        Telescope.getEnabledWatchers().forEach((watcher) => {
-            this.app.use(`/telescope/${watcher}`, express.static(dir + 'index.html'));
-            this.app.use(`/telescope/${watcher}/:id`, express.static(dir + 'index.html'));
+        const dir = resolveClientDir();
+        router.use('/app.js', express.static(join(dir, 'app.js')));
+        router.use('/app.css', express.static(join(dir, 'app.css')));
+        router.use('/app-dark.css', express.static(join(dir, 'app-dark.css')));
+        router.use('/favicon.ico', express.static(join(dir, 'favicon.ico')));
+        const serveIndex = (request, response) => response.type('html').send(readIndex(this.config, this.recording));
+        this.getEnabledWatchers().forEach((watcher) => {
+            router.get(`/${watcher}`, serveIndex);
+            router.get(`/${watcher}/:id`, serveIndex);
         });
-        this.app.get('/telescope/', (request, response) => response.redirect('/telescope/requests'));
+        router.get('/', (request, response) => response.redirect(`/${this.config.path}/requests`));
+        return router;
     }
 }
-Telescope.enabledWatchers = [
-    RequestWatcher,
-    ErrorWatcher,
-    ClientRequestWatcher,
-    DumpWatcher,
-    LogWatcher
-];

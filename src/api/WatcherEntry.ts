@@ -1,34 +1,42 @@
-import {v4 as uuidv4} from "uuid"
+import {randomUUID} from "node:crypto"
 import {RequestWatcherData} from "./watchers/RequestWatcher.js"
 import {ErrorWatcherData} from "./watchers/ErrorWatcher.js"
 import {DumpWatcherData} from "./watchers/DumpWatcher.js"
 import {LogWatcherData} from "./watchers/LogWatcher.js"
 import {ClientRequestWatcherData} from "./watchers/ClientRequestWatcher.js"
+import {QueryWatcherData} from "./watchers/QueryWatcher.js"
 
-export enum WatcherEntryDataType
-{
-    requests = "request",
-    exceptions = "exception",
-    dumps = "dump",
-    logs = "log",
-    clientRequests = "client-request",
-}
+export const WatcherEntryDataType = {
+    requests: "request",
+    exceptions: "exception",
+    dumps: "dump",
+    logs: "log",
+    queries: "query",
+    clientRequests: "client-request",
+} as const
 
-export enum WatcherEntryCollectionType
-{
-    request = "requests",
-    exception = "exceptions",
-    dump = "dumps",
-    log = "logs",
-    clientRequest = "client-requests",
-}
+export type WatcherEntryDataType =
+    typeof WatcherEntryDataType[keyof typeof WatcherEntryDataType]
+
+export const WatcherEntryCollectionType = {
+    request: "requests",
+    exception: "exceptions",
+    dump: "dumps",
+    log: "logs",
+    query: "queries",
+    clientRequest: "client-requests",
+} as const
+
+export type WatcherEntryCollectionType =
+    typeof WatcherEntryCollectionType[keyof typeof WatcherEntryCollectionType]
 
 export type WatcherType =
     RequestWatcherData |
     ErrorWatcherData |
     DumpWatcherData |
     ClientRequestWatcherData |
-    LogWatcherData
+    LogWatcherData |
+    QueryWatcherData
 
 export default abstract class WatcherEntry<T extends WatcherType>
 {
@@ -43,7 +51,7 @@ export default abstract class WatcherEntry<T extends WatcherType>
 
     protected constructor(name: WatcherEntryDataType, data: T, batchId?: string)
     {
-        this.id = uuidv4()
+        this.id = randomUUID()
         this.created_at = new Date().toISOString()
         this.family_hash = ''
         this.sequence = Math.round(Math.random() * 100000)
